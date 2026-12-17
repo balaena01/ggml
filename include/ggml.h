@@ -552,6 +552,7 @@ extern "C" {
         GGML_OP_CONV_2D,
         GGML_OP_CONV_3D,
         GGML_OP_CONV_2D_DW,
+        GGML_OP_CONV_1D_CT,
         GGML_OP_CONV_TRANSPOSE_2D,
         GGML_OP_POOL_1D,
         GGML_OP_POOL_2D,
@@ -2233,6 +2234,17 @@ extern "C" {
     // a:   KW    KH    1    C    convolution kernel
     // b:   W     H     C    N    input data
     // res: W_out H_out C    N
+    // A stride-1 convolution over time of activations that lie [channels, time], as the columns of a matrix product do:
+    // a: [in, out, width] and b: [in, time], both F32 and contiguous, give [out, time + 2 * pad - (width - 1) * dilation],
+    // with `pad` frames of zeros taken on each side of b. A backend computes it as one matrix product whose columns
+    // are windows of b.
+    GGML_API struct ggml_tensor * ggml_conv_1d_ct(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            int                   dilation,
+            int                   pad);
+
     GGML_API struct ggml_tensor * ggml_conv_2d_dw_direct(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,

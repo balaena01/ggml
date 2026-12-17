@@ -155,6 +155,13 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    uint padded_N;
+    uint conv_c;
+    uint conv_gap_a;
+    uint conv_gap_b;
+    uint conv_pad;
+    uint conv_dilation;
+    uint conv_frames;
 #endif
 } p;
 
@@ -199,6 +206,10 @@ shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
 #ifdef COOPMAT
 shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
 #endif
+
+// The columns of B that hold values: all N of them, or for a tap of a padded convolution those whose frame exists.
+uint b_col_lo = 0;
+uint b_col_hi = 0;
 
 #include "mul_mm_id_funcs.glsl"
 #include "mul_mm_funcs.glsl"
@@ -264,8 +275,18 @@ void main() {
     const uint tiwc = tiw / (WSUBM / TM);
 #endif
 
+#if defined(COOPMAT) || defined(MUL_MAT_ID)
     const uint warp_r = warp_i % (BM / WM);
     const uint warp_c = warp_i / (BM / WM);
+#else
+    // A wave holds consecutive warps. They share a column block by default, so the waves past the last column skip
+    // their accumulation; when the rows are padded more than the columns, they share a row block instead.
+    const uint pad_m = (BM - p.M % BM) % BM;
+    const uint pad_n = (BN - p.N % BN) % BN;
+    const bool rows_by_wave = BM / WM == BN / WN && pad_m * p.N > pad_n * p.M;
+    const uint warp_r = rows_by_wave ? warp_i / (BN / WN) : warp_i % (BM / WM);
+    const uint warp_c = rows_by_wave ? warp_i % (BN / WN) : warp_i / (BM / WM);
+#endif
 
 #if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16)
     const uint LOAD_VEC_A_EFF = (ALIGNED != 0) ? LOAD_VEC_A : 1;
@@ -315,6 +336,19 @@ void main() {
     uint pos_b = (batch_idx * p.batch_stride_b + ic * BN * p.stride_b + start_k) / LOAD_VEC_B_EFF;
 #endif
 
+#ifndef MUL_MAT_ID
+    // A convolution's taps lie apart in A and in B: each begins conv_gap entries past the end of the one before.
+    uint conv_tap = 0;
+    b_col_hi = p.N;
+    if (p.conv_c != 0) {
+        conv_tap = start_k / p.conv_c;
+        pos_a += conv_tap * (p.conv_gap_a / LOAD_VEC_A_EFF);
+        // column n of a tap is frame n + tap * dilation - pad of B; the offset wraps for the frames that do not exist,
+        // which are not read
+        pos_b += conv_tap * (p.conv_gap_b / LOAD_VEC_B_EFF) - p.conv_pad * (p.stride_b / LOAD_VEC_B_EFF);
+    }
+#endif
+
 #ifdef COOPMAT
     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a;
     coopmat<FLOAT_TYPE, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b;
@@ -339,6 +373,13 @@ void main() {
 #endif
 
     for (uint block = start_k; block < end_k; block += BK) {
+#ifndef MUL_MAT_ID
+        if (p.conv_c != 0) {
+            const uint shift = conv_tap * p.conv_dilation;
+            b_col_lo = p.conv_pad > shift ? p.conv_pad - shift : 0;
+            b_col_hi = min(p.N, p.conv_frames + p.conv_pad - shift);
+        }
+#endif
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
             load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
         }
@@ -360,6 +401,13 @@ void main() {
 
         pos_a += BK / LOAD_VEC_A_EFF;
         pos_b += BK / LOAD_VEC_B_EFF;
+#ifndef MUL_MAT_ID
+        if (p.conv_c != 0 && (block + BK) % p.conv_c == 0) {
+            pos_a += p.conv_gap_a / LOAD_VEC_A_EFF;
+            pos_b += p.conv_gap_b / LOAD_VEC_B_EFF;
+            conv_tap++;
+        }
+#endif
 
 #ifdef COOPMAT
 #ifdef MUL_MAT_ID
@@ -381,6 +429,10 @@ void main() {
         }
 #endif
 #else
+#ifndef MUL_MAT_ID
+        // threads whose outputs all lie past the last row or column have nothing to accumulate
+        if (ic * BN + warp_c * WN + tiwc * TN < p.N && ir * BM + warp_r * WM + tiwr * TM < p.M)
+#endif
         [[unroll]] for (uint i = 0; i < BK / BK_STEP; i++) {
             // Load from shared into cache
             [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {

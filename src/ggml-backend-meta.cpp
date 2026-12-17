@@ -989,6 +989,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_CONV_2D:
             case GGML_OP_CONV_3D:
             case GGML_OP_CONV_2D_DW:
+            case GGML_OP_CONV_1D_CT:
             case GGML_OP_CONV_TRANSPOSE_2D:
             case GGML_OP_POOL_1D:
             case GGML_OP_POOL_2D:

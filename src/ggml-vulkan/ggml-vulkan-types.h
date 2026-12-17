@@ -672,6 +672,7 @@ struct vk_device_struct {
     uint32_t debug_cmdbuf_idx {};
 
     vk::PhysicalDevice physical_device;
+    bool ps4 = false;  // a PlayStation 4 GPU under RADV
     vk::PhysicalDeviceProperties properties;
     std::string name;
     uint64_t max_memory_allocation_size;

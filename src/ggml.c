@@ -1062,6 +1062,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "CONV_2D",
     "CONV_3D",
     "CONV_2D_DW",
+    "CONV_1D_CT",
     "CONV_TRANSPOSE_2D",
     "POOL_1D",
     "POOL_2D",
@@ -1113,7 +1114,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1178,6 +1179,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "conv_2d(x)",
     "conv_3d(x)",
     "conv_2d_dw(x)",
+    "conv_1d_ct(x)",
     "conv_transpose_2d(x)",
     "pool_1d(x)",
     "pool_2d(x)",
@@ -1229,7 +1231,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -4961,6 +4963,33 @@ struct ggml_tensor * ggml_conv_2d_dw_direct(
     ggml_set_op_params(result, params, sizeof(params));
 
     result->op     = GGML_OP_CONV_2D_DW;
+    result->src[0] = a;
+    result->src[1] = b;
+    return result;
+}
+
+// ggml_conv_1d_ct
+
+struct ggml_tensor * ggml_conv_1d_ct(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        int                   dilation,
+        int                   pad) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(b));
+    GGML_ASSERT(a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1);
+    GGML_ASSERT(a->ne[0] == b->ne[0]);
+    GGML_ASSERT(dilation >= 1 && pad >= 0);
+    const int64_t reach = (a->ne[2] - 1) * dilation;
+    GGML_ASSERT(b->ne[1] + 2 * pad > reach);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a->ne[1], b->ne[1] + 2 * pad - reach);
+
+    int32_t params[] = { dilation, pad };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_CONV_1D_CT;
     result->src[0] = a;
     result->src[1] = b;
     return result;

@@ -7942,6 +7942,39 @@ static void ggml_compute_forward_conv_2d_dw_whcn(
     }
 }
 
+// ggml_compute_forward_conv_1d_ct
+
+void ggml_compute_forward_conv_1d_ct(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * kernel = dst->src[0];  // [in, out, width]
+    const ggml_tensor * src = dst->src[1];     // [in, time]
+    GGML_ASSERT(kernel->type == GGML_TYPE_F32 && src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(kernel) && ggml_is_contiguous(src) && ggml_is_contiguous(dst));
+
+    const int64_t in = kernel->ne[0], out = kernel->ne[1], width = kernel->ne[2], frames = dst->ne[1];
+    const int64_t dilation = dst->op_params[0], pad = dst->op_params[1], src_frames = src->ne[1];
+    const float * w = (const float *) kernel->data;
+    const float * x = (const float *) src->data;
+    float * y = (float *) dst->data;
+
+    const int64_t per_thread = (frames + params->nth - 1) / params->nth;
+    const int64_t first = params->ith * per_thread, last = MIN(first + per_thread, frames);
+    for (int64_t t = first; t < last; t++) {
+        for (int64_t o = 0; o < out; o++) {
+            float sum = 0.0f;
+            for (int64_t k = 0; k < width; k++) {
+                const int64_t frame = t + k * dilation - pad;
+                if (frame < 0 || frame >= src_frames) continue;
+                float tap = 0.0f;
+                ggml_vec_dot_f32((int) in, &tap, 0, w + (k * out + o) * in, 0, x + frame * in, 0, 1);
+                sum += tap;
+            }
+            y[t * out + o] = sum;
+        }
+    }
+}
+
 void ggml_compute_forward_conv_2d_dw(
         const ggml_compute_params * params,
         ggml_tensor * dst) {

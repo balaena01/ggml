@@ -1419,6 +1419,17 @@ static std::vector<uint32_t> get_fa_spec_constants(const vk_fa_pipeline_state& s
     };
 }
 
+// The PlayStation 4's GPUs under RADV (Liverpool, and Gladius of the Pro)
+static bool ggml_vk_is_ps4(const vk::PhysicalDeviceProperties & props) {
+    const std::string name = props.deviceName.data();
+    return name.find("LIVERPOOL") != std::string::npos || name.find("Liverpool") != std::string::npos ||
+           name.find("GLADIUS") != std::string::npos || name.find("Gladius") != std::string::npos;
+}
+
+// The PS4's GPUs hang in mul_mat_vec when rows x columns per workgroup gets large, so the columns are capped at 2 there;
+// GGML_VK_MUL_MAT_VEC_MAX_COLS sets the cap on any device.
+static uint32_t ggml_vk_mmv_cols_limit = mul_mat_vec_max_cols;
+
 // f32_operands: the scalar shader built for devices without fp16, which stages both operands in float on any device
 static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type,
                                          bool f32_operands = false) {
@@ -1844,6 +1855,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if ((device->architecture == AMD_GCN) && (device->driver_id != vk::DriverId::eAmdProprietary)) {
             m_warptile_mmq = m_warptile_mmq_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
             m_warptile_mmqid = m_warptile_mmqid_int = { 256, 64, 64, 32, 16, 16, 2, 2, 2, 1, 16 };
+            if (device->ps4) {
+                // measured on the PS4: 25 to 35% above the default tile for float weights
+                m_warptile = { 256, 64, 64, 16, 16, 16, 2, 2, 2, 1, 16 };
+            }
         } else if (device->vendor_id == VK_VENDOR_ID_AMD && device->coopmat_support && device->driver_id != vk::DriverId::eAmdProprietary) {
             // This is intentionally using tx_m values, slight performance increase
             l_warptile = { 256, 128, 128, 16, mm_warp_8, 64, 2, tm_m, tn_m, tk_m, mm_warp_8 };
@@ -1873,6 +1888,23 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 l_mmq_wg_denoms = { 128, 256, 1 };
                 l_align         = 32;  //set as BK
             }
+        }
+
+        // tuning overrides: GGML_VK_WT_MMQ_{S,M,L}="BLOCK,BM,BN,BK,WM,WN,WMITER,TM,TN,TK,WARP"
+        {
+            auto const wt_env = [](const char * name, std::vector<uint32_t> & wt, std::array<uint32_t, 3> & denoms) {
+                const char * env = getenv(name);
+                if (!env) return;
+                std::vector<uint32_t> v;
+                for (const char * c = env; *c;) { v.push_back((uint32_t)strtoul(c, (char **)&c, 10)); if (*c == ',') c++; }
+                if (v.size() == 11) { wt = v; denoms = { v[1], v[2], 1 }; }
+            };
+            wt_env("GGML_VK_WT_MM_S", s_warptile, s_wg_denoms);
+            wt_env("GGML_VK_WT_MM_M", m_warptile, m_wg_denoms);
+            wt_env("GGML_VK_WT_MM_L", l_warptile, l_wg_denoms);
+            wt_env("GGML_VK_WT_MMQ_S", s_warptile_mmq, s_mmq_wg_denoms);
+            wt_env("GGML_VK_WT_MMQ_M", m_warptile_mmq, m_mmq_wg_denoms);
+            wt_env("GGML_VK_WT_MMQ_L", l_warptile_mmq, l_mmq_wg_denoms);
         }
 
         const bool use_cm1_int = device->coopmat_int_support &&
@@ -4121,7 +4153,14 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->architecture = get_device_architecture(device->physical_device);
 
         const char* GGML_VK_PREFER_HOST_MEMORY = getenv("GGML_VK_PREFER_HOST_MEMORY");
-        device->prefer_host_memory = GGML_VK_PREFER_HOST_MEMORY != nullptr;
+        // On the PS4, device-local buffers past the small VRAM carve-out are 4 to 6 times slower than host-visible ones
+        device->ps4 = ggml_vk_is_ps4(device->physical_device.getProperties());
+        device->prefer_host_memory = GGML_VK_PREFER_HOST_MEMORY != nullptr || device->ps4;
+        if (const char * env = getenv("GGML_VK_MUL_MAT_VEC_MAX_COLS")) {
+            ggml_vk_mmv_cols_limit = std::min<uint32_t>(std::max(1, atoi(env)), mul_mat_vec_max_cols);
+        } else if (device->ps4) {
+            ggml_vk_mmv_cols_limit = 2;
+        }
 
         const char* GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM = getenv("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM");
         device->disable_host_visible_vidmem = GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM != nullptr;
@@ -4956,6 +4995,11 @@ vk_device ggml_vk_get_device(size_t idx) {
             }
 #endif
 
+            if (const char * env = getenv("GGML_VK_MM_TILES")) {  // any of "sml"
+                device->mul_mat_s[i] = strchr(env, 's') != nullptr;
+                device->mul_mat_m[i] = strchr(env, 'm') != nullptr;
+                device->mul_mat_l[i] = strchr(env, 'l') != nullptr;
+            }
             device->mul_mat_l_int[i]    = device->mul_mat_l[i];
             device->mul_mat_m_int[i]    = device->mul_mat_m[i];
             device->mul_mat_s_int[i]    = device->mul_mat_s[i];
@@ -6466,11 +6510,20 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const uint64_t ne03 = src0->ne[3];
 
     const uint64_t ne10 = src1->ne[0];
-    const uint64_t ne11 = src1->ne[1];
-    const uint64_t ne12 = src1->ne[2];
-    const uint64_t ne13 = src1->ne[3];
+    uint64_t ne11 = src1->ne[1];
+    uint64_t ne12 = src1->ne[2];
+    uint64_t ne13 = src1->ne[3];
 
-    const uint64_t ne21 = dst->ne[1];
+    uint64_t ne21 = dst->ne[1];
+    // One matrix times a batch is one product over the columns of every batch: a tile is padded once, at the end,
+    // rather than at the end of each batch. Measured on the PS4, 3 batches of 100 columns take 16% less so.
+    if (ctx->device->ps4 && ne02 == 1 && ne03 == 1 && ne12 * ne13 > 1 && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+        getenv("GGML_VK_KEEP_BATCHES") == nullptr) {
+        ne11 *= ne12 * ne13;
+        ne21 = ne11;
+        ne12 = 1;
+        ne13 = 1;
+    }
     const uint32_t stride_d = dst->nb[1] / ggml_type_size(dst->type);
     const uint32_t stride_batch_d = stride_d*ne21;
 
@@ -6827,6 +6880,7 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
 
     GGML_UNUSED(m);
 }
+
 
 static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, bool swap_inputs = false) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
@@ -7491,7 +7545,7 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx, true);
     // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
     // when ne12 and ne13 are one.
-    } else if ((dst->ne[1] == 1 || (dst->ne[1] <= mul_mat_vec_max_cols && src1->ne[2] * src1->ne[3] == 1)) &&
+    } else if ((dst->ne[1] == 1 || (dst->ne[1] <= ggml_vk_mmv_cols_limit && src1->ne[2] * src1->ne[3] == 1)) &&
                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || ggml_is_quantized(src0->type))) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
     } else {
@@ -12238,8 +12292,11 @@ void ggml_vk_conv_2d(ggml_backend_vk_context * ctx, vk_context & subctx, const g
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
 
     GGML_TENSOR_BINARY_OP_LOCALS
-    GGML_ASSERT(nb00 == sizeof(float) || nb00 == sizeof(ggml_fp16_t));
-    GGML_ASSERT(nb10 == sizeof(float));
+    // A dimension of one element has no stride to follow, so a permuted view whose width is 1 is taken as it lies:
+    // the kernel of a convolution over [channels, time], for one, and its input.
+    const size_t es0 = ggml_type_size(src0->type), es1 = sizeof(float);
+    GGML_ASSERT(nb00 == es0 || ne00 == 1);
+    GGML_ASSERT(nb10 == es1 || ne10 == 1);
     GGML_ASSERT(nb0 == sizeof(float));
 
     bool transpose = dst->op == GGML_OP_CONV_TRANSPOSE_2D;
@@ -12256,19 +12313,63 @@ void ggml_vk_conv_2d(ggml_backend_vk_context * ctx, vk_context & subctx, const g
     p.OW = static_cast<uint32_t>(ne0);
     p.OH = static_cast<uint32_t>(ne1);
 
-    p.nb01 = static_cast<uint32_t>(nb01 / nb00);
-    p.nb02 = static_cast<uint32_t>(nb02 / nb00);
-    p.nb03 = static_cast<uint32_t>(nb03 / nb00);
+    p.nb01 = static_cast<uint32_t>(nb01 / es0);
+    p.nb02 = static_cast<uint32_t>(nb02 / es0);
+    p.nb03 = static_cast<uint32_t>(nb03 / es0);
 
-    p.nb11 = static_cast<uint32_t>(nb11 / nb10);
-    p.nb12 = static_cast<uint32_t>(nb12 / nb10);
-    p.nb13 = static_cast<uint32_t>(nb13 / nb10);
+    p.nb11 = static_cast<uint32_t>(nb11 / es1);
+    p.nb12 = static_cast<uint32_t>(nb12 / es1);
+    p.nb13 = static_cast<uint32_t>(nb13 / es1);
 
     p.nb1 = static_cast<uint32_t>(nb1 / nb0);
     p.nb2 = static_cast<uint32_t>(nb2 / nb0);
     p.nb3 = static_cast<uint32_t>(nb3 / nb0);
 
     ggml_vk_op_f32(ctx, subctx, src0, src1, nullptr, nullptr, dst, dst->op, std::move(p));
+}
+
+// Whether CONV_1D_CT runs as one matrix product: the float kernel takes K in blocks of 32, which a tap must hold whole.
+static bool ggml_vk_conv_1d_ct_supported(const ggml_tensor * op) {
+    const ggml_tensor * kernel = op->src[0];
+    const ggml_tensor * src = op->src[1];
+    return kernel->type == GGML_TYPE_F32 && src->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+           ggml_is_contiguous(kernel) && ggml_is_contiguous(src) && kernel->ne[0] % 32 == 0 &&
+           (uint64_t) ggml_nelements(kernel) < (1ull << 31) && (uint64_t) ggml_nelements(src) < (1ull << 31);
+}
+
+// CONV_1D_CT as a matrix product: the rows of A are the outputs of the kernel and the columns of B the windows of the
+// input, a tap of `in` entries after another. In memory a tap of A lies in * out entries after the one before and a
+// tap of B dilation * in, which the kernel follows through conv_gap_a and conv_gap_b.
+void ggml_vk_conv_1d_ct(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0,
+                        const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_vk_conv_1d_ct_supported(dst));
+    const uint32_t in = (uint32_t) src0->ne[0], out = (uint32_t) src0->ne[1], width = (uint32_t) src0->ne[2];
+    const uint32_t frames = (uint32_t) dst->ne[1];
+    const uint32_t dilation = (uint32_t) ggml_get_op_params_i32(dst, 0), pad = (uint32_t) ggml_get_op_params_i32(dst, 1);
+
+    const std::vector<vk_matmul_pipeline_pair> * mmp_map =
+        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, GGML_TYPE_F32, GGML_TYPE_F32, GGML_PREC_F32, false, false);
+    if (mmp_map == nullptr) {
+        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, GGML_TYPE_F32, GGML_TYPE_F32, GGML_PREC_F32, false, true);
+    }
+    GGML_ASSERT(mmp_map != nullptr);
+    // the kernel that checks its bounds, which is how it leaves out the frames of the padding
+    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, out, frames, false, false);
+    GGML_ASSERT((uint64_t) CEIL_DIV(frames, pipeline->wg_denoms[1]) <= ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+
+    ggml_backend_vk_buffer_context * kernel_ctx = (ggml_backend_vk_buffer_context *) src0->buffer->context;
+    ggml_backend_vk_buffer_context * src_ctx = (ggml_backend_vk_buffer_context *) src1->buffer->context;
+    ggml_backend_vk_buffer_context * dst_ctx = (ggml_backend_vk_buffer_context *) dst->buffer->context;
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    const vk_mat_mat_push_constants pc = { out, frames, in * width, in, in, out, in * out * width, in * (uint32_t) src1->ne[1], out * frames,
+                                           0, 1, in * width, 1, 1, 1, 1, frames, in, in * out - in, (dilation - 1) * in,
+                                           pad, dilation, (uint32_t) src1->ne[1] };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                              { vk_subbuffer{ kernel_ctx->dev_buffer, vk_tensor_offset(src0) + src0->view_offs, ggml_nbytes(src0) },
+                                vk_subbuffer{ src_ctx->dev_buffer, vk_tensor_offset(src1) + src1->view_offs, ggml_nbytes(src1) },
+                                vk_subbuffer{ dst_ctx->dev_buffer, vk_tensor_offset(dst) + dst->view_offs, ggml_nbytes(dst) } },
+                              pc, { out, frames, 1 });
 }
 
 void ggml_vk_conv_3d(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0,
@@ -12967,6 +13068,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
     case GGML_OP_CONV_2D_DW:
         ggml_vk_conv_2d_dw(ctx, compute_ctx, src0, src1, node);
+
+        break;
+    case GGML_OP_CONV_1D_CT:
+        ggml_vk_conv_1d_ct(ctx, compute_ctx, src0, src1, node);
 
         break;
     case GGML_OP_LEAKY_RELU:
@@ -16162,6 +16267,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_CONV_2D_DW:
             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16)
                 && op->src[1]->type == GGML_TYPE_F32;
+        case GGML_OP_CONV_1D_CT:
+            return ggml_vk_conv_1d_ct_supported(op);
         case GGML_OP_POOL_1D:
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_POOL_2D:

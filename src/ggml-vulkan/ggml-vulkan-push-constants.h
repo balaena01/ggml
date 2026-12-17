@@ -13,6 +13,11 @@ struct vk_mat_mat_push_constants {
     uint32_t k_split;
     uint32_t ne02; uint32_t ne12; uint32_t broadcast2; uint32_t broadcast3;
     uint32_t padded_N;
+    // CONV_1D_CT: K runs over the taps of a convolution, conv_c entries each; past a tap, A and B jump these entries.
+    // B has conv_frames columns, conv_pad columns of zeros stand on each side of them, and a tap reads conv_dilation
+    // columns after the one before.
+    uint32_t conv_c; uint32_t conv_gap_a; uint32_t conv_gap_b;
+    uint32_t conv_pad; uint32_t conv_dilation; uint32_t conv_frames;
 };
 
 struct vk_mat_vec_push_constants {
